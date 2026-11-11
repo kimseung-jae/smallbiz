@@ -8,6 +8,7 @@ const sharp = require('sharp');
 const { getSampleFiles } = require('./sampleMedia');
 const { serializeUpload } = require('../lib/requestQueue');
 const { pickFormatAndCaptions } = require('../lib/reelsFormat');
+const { hasImageAIKey, restyleImageAsAnimation } = require('../lib/aiClient');
 
 // Render 무료 플랜(RAM 512MB)에서 1080x1920은 물론 720x1280도 "Ran out of memory (used over
 // 512MB)"로 인스턴스가 죽는 걸 이벤트 로그로 직접 확인했다 — 한 단계 더 낮춰서 여유를 둔다.
@@ -266,6 +267,43 @@ function selectPhotosForSegments(files, format, cutCounts) {
   return assignment;
 }
 
+// 사진 컷을 AI로 따뜻한 2D 애니메이션/일러스트 스타일로 다시 그린다 — aiClient.restyleImageAsAnimation은
+// 원래 릴스용으로 만들어졌지만 실제로는 연결된 적이 없던 기능이다. 같은 사진이 커서 순환으로
+// 여러 구간에 중복 배정될 수 있어 경로별로 한 번만 변환해서 캐싱하고, 영상이거나 변환이
+// 실패하면(크레딧 소진, 타임아웃 등) 원본 사진을 그대로 써서 릴스 생성 자체는 항상 성공하게 한다.
+async function restylePhotoAssignment(photoAssignment, workDir) {
+  if (!hasImageAIKey()) return;
+  const cache = new Map();
+
+  for (const segId of Object.keys(photoAssignment)) {
+    const list = photoAssignment[segId];
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      if (file.mimetype.startsWith('video/')) continue;
+
+      if (!cache.has(file.path)) {
+        try {
+          const buffer = fs.readFileSync(file.path);
+          const restyled = await restyleImageAsAnimation(buffer, file.mimetype);
+          if (restyled) {
+            const outPath = path.join(workDir, `ai-${path.basename(file.path)}.png`);
+            fs.writeFileSync(outPath, restyled);
+            cache.set(file.path, { path: outPath, mimetype: 'image/png' });
+          } else {
+            cache.set(file.path, null);
+          }
+        } catch (err) {
+          console.error('reels AI restyle failed, using original photo:', err.message);
+          cache.set(file.path, null);
+        }
+      }
+
+      const replacement = cache.get(file.path);
+      if (replacement) list[i] = { ...file, path: replacement.path, mimetype: replacement.mimetype };
+    }
+  }
+}
+
 // 포맷 정의 + 채워진 문구 + 사진 배정을 실제 ffmpeg 호출 순서(클립 하나하나)로 펼친다.
 function buildClipSpecs(format, captions, cutCounts, photoAssignment, { storeName, address }) {
   const specs = [];
@@ -319,13 +357,15 @@ module.exports = (upload) => {
   async function generateReelsVideo({ files, storeName, address, mood, formatResult }) {
     const { format, captions, cutCounts, formatId } = formatResult;
     const photoAssignment = selectPhotosForSegments(files, format, cutCounts);
-    const specs = buildClipSpecs(format, captions, cutCounts, photoAssignment, { storeName, address });
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reels-'));
     const clipPaths = [];
     const clipDurations = [];
 
     try {
+      await restylePhotoAssignment(photoAssignment, workDir);
+      const specs = buildClipSpecs(format, captions, cutCounts, photoAssignment, { storeName, address });
+
       for (let idx = 0; idx < specs.length; idx++) {
         const spec = specs[idx];
         const clipPath = path.join(workDir, `clip_${idx}.mp4`);

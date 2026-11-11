@@ -6,7 +6,7 @@ const { execFile } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const sharp = require('sharp');
 const { getSampleFiles } = require('./sampleMedia');
-const { serializeUpload } = require('../lib/requestQueue');
+const { runExclusive } = require('../lib/requestQueue');
 const { pickFormatAndCaptions } = require('../lib/reelsFormat');
 const { hasImageAIKey, restyleImageAsAnimation, generateVideoClip } = require('../lib/aiClient');
 
@@ -382,6 +382,21 @@ module.exports = (upload) => {
   // 받더라도 릴스에 실제로 쓰는 건 앞 4장까지만으로 제한한다 — 이 선에서는 안정적으로 확인됨.
   const MAX_REELS_PHOTOS = 4;
 
+  // 실제 AI 영상 생성이 붙으면서 릴스 한 건이 수십 초~몇 분까지 걸릴 수 있게 됐다 — 이만큼 긴
+  // 요청을 그대로 들고 있으면 Render 게이트웨이가 "응답 없는 요청"으로 보고 끊어버린다(502),
+  // 과거에 AI 사진변환(몇십 초)만 얹었을 때도 사진 2장만 넘으면 502가 났던 전력이 있다(아래
+  // '/' 라우트 주석 참고). 그래서 요청을 받으면 작업 ID만 즉시 응답하고, 실제 생성은 응답을
+  // 보낸 뒤 백그라운드에서 돌려 "/status/:jobId"로 따로 조회하게 한다 — HTTP 연결이 생성 시간과
+  // 무관해지므로 몇 분이 걸려도 게이트웨이 타임아웃을 만나지 않는다.
+  const jobs = new Map();
+  const JOB_RETENTION_MS = 2 * 60 * 60 * 1000; // output/ 파일 보존 기간(2시간)과 맞춤
+  setInterval(() => {
+    const cutoff = Date.now() - JOB_RETENTION_MS;
+    for (const [id, job] of jobs) {
+      if (job.createdAt < cutoff) jobs.delete(id);
+    }
+  }, 60 * 60 * 1000);
+
   // 포맷 템플릿(JSON) + 채워진 문구 + 사진들을 받아 실제 mp4 파일을 만든다. 라우트 핸들러와
   // (AI 호출 없이 포맷을 직접 지정해서 돌리는) 테스트 스크립트가 공유해서 쓴다.
   async function generateReelsVideo({ files, storeName, address, category, mood, formatResult }) {
@@ -536,7 +551,19 @@ module.exports = (upload) => {
     }
   }
 
-  router.post('/', serializeUpload(upload.array('photos', 6), async (req, res) => {
+  // 업로드(디스크 쓰기)만 먼저 전역 큐에 태운다 — 동시 업로드 여러 건만으로도(뒤 처리 없이)
+  // Render 무료 인스턴스가 죽는 걸 확인한 전력이 있어서(requestQueue.js 주석 참고), 이 짧은
+  // 구간만큼은 다른 무거운 라우트들과 순서를 공유한다. 업로드가 끝나는 즉시(응답 전송 직후)
+  // 이 락은 풀리므로, 뒤에 이어지는 느린 생성 단계가 다른 요청의 업로드까지 묶어두지 않는다.
+  router.post('/', (req, res, next) => {
+    runExclusive(() => new Promise((resolve, reject) => {
+      upload.array('photos', 6)(req, res, (err) => (err ? reject(err) : resolve()));
+    }))
+      .then(() => handleUpload(req, res))
+      .catch(next);
+  });
+
+  function handleUpload(req, res) {
     const { mood, useSample, storeName, address, category, features } = req.body;
     const uploadedFiles = useSample === 'true' ? getSampleFiles(4) : req.files;
 
@@ -545,28 +572,46 @@ module.exports = (upload) => {
     }
     const files = uploadedFiles.slice(0, MAX_REELS_PHOTOS);
     const trimmedCount = uploadedFiles.length - files.length;
+    const trimmedNote = trimmedCount > 0
+      ? `릴스는 서버 안정성을 위해 최대 ${MAX_REELS_PHOTOS}장까지만 사용돼요. 앞 ${MAX_REELS_PHOTOS}장으로 만들었어요.`
+      : null;
 
-    try {
-      const formatResult = await pickFormatAndCaptions({ storeName, category, features, photoCount: files.length });
-      const { outName, hasMusic } = await generateReelsVideo({ files, storeName, address, category, mood, formatResult });
+    const jobId = `reels-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+    jobs.set(jobId, { status: 'pending', createdAt: Date.now() });
+    res.status(202).json({ jobId, status: 'pending' });
 
-      res.json({
-        url: `/output/${outName}`,
-        hasMusic,
-        formatId: formatResult.formatId,
-        trimmedNote: trimmedCount > 0
-          ? `릴스는 서버 안정성을 위해 최대 ${MAX_REELS_PHOTOS}장까지만 사용돼요. 앞 ${MAX_REELS_PHOTOS}장으로 만들었어요.`
-          : null,
-      });
-    } catch (err) {
-      console.error('reels generation error:', err.message, err.stderr || '');
-      res.status(500).json({ error: '릴스 생성 중 오류가 발생했습니다.', detail: err.stderr || err.message });
-    } finally {
-      for (const f of uploadedFiles) {
-        if (!f.isSample) fs.rm(f.path, { force: true }, () => {});
+    // 실제 생성(AI 영상 호출 + ffmpeg)은 응답을 보낸 뒤 시작한다. 이것도 같은 전역 큐를 거쳐야
+    // 다른 무거운 라우트(포스터/포토툰/카드뉴스/일러스트)와 한 번에 하나씩만 돌아간다는 원칙이
+    // 유지되지만, 이 호출은 어떤 HTTP 응답도 기다리고 있지 않으므로 몇 분이 걸려도 안전하다.
+    runExclusive(async () => {
+      try {
+        const formatResult = await pickFormatAndCaptions({ storeName, category, features, photoCount: files.length });
+        const { outName, hasMusic, formatId } = await generateReelsVideo({ files, storeName, address, category, mood, formatResult });
+        jobs.set(jobId, {
+          status: 'completed',
+          createdAt: jobs.get(jobId).createdAt,
+          result: { url: `/output/${outName}`, hasMusic, formatId, trimmedNote },
+        });
+      } catch (err) {
+        console.error('reels generation error:', err.message, err.stderr || '');
+        jobs.set(jobId, {
+          status: 'failed',
+          createdAt: jobs.get(jobId).createdAt,
+          error: err.stderr || err.message,
+        });
+      } finally {
+        for (const f of uploadedFiles) {
+          if (!f.isSample) fs.rm(f.path, { force: true }, () => {});
+        }
       }
-    }
-  }));
+    });
+  }
+
+  router.get('/status/:jobId', (req, res) => {
+    const job = jobs.get(req.params.jobId);
+    if (!job) return res.status(404).json({ error: '작업을 찾을 수 없습니다(만료되었거나 잘못된 ID).' });
+    res.json(job);
+  });
 
   router.generateReelsVideo = generateReelsVideo;
   return router;

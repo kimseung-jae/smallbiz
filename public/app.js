@@ -895,8 +895,24 @@ async function fetchAutoCaptions(endpoint, body) {
   }
 }
 
+// 릴스는 사진마다 AI 영상 생성이 붙으면서 몇 분까지 걸릴 수 있어, 요청 하나를 계속 붙들고
+// 기다리면 중간에 끊길 위험이 있다(서버도 작업 ID만 즉시 응답하고 뒤에서 처리하는 방식으로
+// 바뀌었다) — 여기서도 응답을 바로 받고, 완료될 때까지 3초 간격으로 상태만 조회한다.
+const REELS_POLL_INTERVAL_MS = 3000;
+
+async function pollReelsJob(jobId) {
+  while (true) {
+    const res = await fetch(`/api/reels/status/${jobId}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok) throw new Error(data.error || '릴스 상태 조회 실패');
+    if (data.status === 'completed') return data.result;
+    if (data.status === 'failed') throw new Error(data.error || '릴스 생성 실패');
+    await new Promise((resolve) => setTimeout(resolve, REELS_POLL_INTERVAL_MS));
+  }
+}
+
 async function generateReels({ storeName, introText, mood, address }) {
-  const reelsEstimate = 12 + selectedFiles.length * 7;
+  const reelsEstimate = 60 + selectedFiles.length * 30;
   const stopTimer = startElapsedTimer((s, remaining) => {
     reelsArea.textContent = `릴스 만드는 중... (${s}초 경과${remainingLabel(remaining)})`;
   }, reelsEstimate);
@@ -909,9 +925,11 @@ async function generateReels({ storeName, introText, mood, address }) {
     if (selectedStoreCategory) fd.append('category', selectedStoreCategory);
     if (introText) fd.append('features', introText);
 
-    const res = await fetch('/api/reels', { method: 'POST', body: fd });
-    const data = await parseJsonSafe(res);
-    if (!res.ok) throw new Error(data.error || '릴스 생성 실패');
+    const submitRes = await fetch('/api/reels', { method: 'POST', body: fd });
+    const submitData = await parseJsonSafe(submitRes);
+    if (!submitRes.ok) throw new Error(submitData.error || '릴스 생성 실패');
+
+    const data = await pollReelsJob(submitData.jobId);
 
     reelsArea.innerHTML = `
       ${data.trimmedNote ? `<div class="blog-note">${data.trimmedNote}</div>` : ''}

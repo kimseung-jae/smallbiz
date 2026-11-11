@@ -8,7 +8,18 @@ const sharp = require('sharp');
 const { getSampleFiles } = require('./sampleMedia');
 const { serializeUpload } = require('../lib/requestQueue');
 const { pickFormatAndCaptions } = require('../lib/reelsFormat');
-const { hasImageAIKey, restyleImageAsAnimation } = require('../lib/aiClient');
+const { hasImageAIKey, restyleImageAsAnimation, generateVideoClip } = require('../lib/aiClient');
+
+// google/veo-3.1-lite가 실제로 받아주는 길이(초) 집합 — 포맷(JSON)의 컷 길이는 초 단위로 자유롭게
+// 정해지지만, 영상 생성 요청은 이 중 하나로만 보낼 수 있어 가장 가까운 값으로 반올림한다.
+const VIDEO_DURATIONS = [4, 6, 8];
+function pickClosestVideoDuration(seconds) {
+  return VIDEO_DURATIONS.reduce((best, d) => (Math.abs(d - seconds) < Math.abs(best - seconds) ? d : best), VIDEO_DURATIONS[0]);
+}
+
+function buildMotionPrompt({ storeName, category, captionText }) {
+  return `${category || '소상공인 가게'}(${storeName || ''}) 홍보 영상의 한 장면. "${captionText || ''}" 분위기를 살려서, 카메라가 아주 부드럽고 천천히 움직인다(패닝 또는 살짝 줌인/줌아웃). 사실적이고 따뜻한 분위기로, 과장되거나 빠른 컷 없이 자연스럽게. 사진 속 간판·메뉴·인테리어·음식의 구도와 디테일은 최대한 그대로 유지해줘.`;
+}
 
 // Render 무료 플랜(RAM 512MB)에서 1080x1920은 물론 720x1280도 "Ran out of memory (used over
 // 512MB)"로 인스턴스가 죽는 걸 이벤트 로그로 직접 확인했다 — 한 단계 더 낮춰서 여유를 둔다.
@@ -267,40 +278,59 @@ function selectPhotosForSegments(files, format, cutCounts) {
   return assignment;
 }
 
-// 사진 컷을 AI로 따뜻한 2D 애니메이션/일러스트 스타일로 다시 그린다 — aiClient.restyleImageAsAnimation은
-// 원래 릴스용으로 만들어졌지만 실제로는 연결된 적이 없던 기능이다. 같은 사진이 커서 순환으로
-// 여러 구간에 중복 배정될 수 있어 경로별로 한 번만 변환해서 캐싱하고, 영상이거나 변환이
-// 실패하면(크레딧 소진, 타임아웃 등) 원본 사진을 그대로 써서 릴스 생성 자체는 항상 성공하게 한다.
-async function restylePhotoAssignment(photoAssignment, workDir) {
+// 사진 컷을 실제 AI 영상(image-to-video)으로 바꾼다 — 실패하면(크레딧 소진, 타임아웃, 모델 거부 등)
+// 따뜻한 2D 애니메이션 정지 이미지로, 그마저 실패하면 원본 사진으로 떨어지는 3단계 안전장치다.
+// 원본 매장/음식 사진을 바로 첫 프레임으로 넣어야 실사 영상이 간판·메뉴 구도를 그대로 유지하므로,
+// 애니메이션 변환은 영상 생성이 성공하면 아예 거치지 않는다(비용/시간 이중 지불 방지).
+// 같은 사진이 커서 순환으로 여러 컷에 중복 배정될 수 있어 경로별로 한 번만 생성해서 캐싱하고,
+// 사진마다 독립적인 네트워크 호출(폴링 대기 수십 초~1~2분)이라 Promise.all로 동시에 처리해
+// 전체 대기시간이 "컷 수 x 생성시간"이 아니라 "가장 느린 컷 1개" 수준이 되게 한다.
+async function prepareAiPhotoSources(specs, workDir, { storeName, category }) {
   if (!hasImageAIKey()) return;
   const cache = new Map();
 
-  for (const segId of Object.keys(photoAssignment)) {
-    const list = photoAssignment[segId];
-    for (let i = 0; i < list.length; i++) {
-      const file = list[i];
-      if (file.mimetype.startsWith('video/')) continue;
-
-      if (!cache.has(file.path)) {
-        try {
-          const buffer = fs.readFileSync(file.path);
-          const restyled = await restyleImageAsAnimation(buffer, file.mimetype);
-          if (restyled) {
-            const outPath = path.join(workDir, `ai-${path.basename(file.path)}.png`);
-            fs.writeFileSync(outPath, restyled);
-            cache.set(file.path, { path: outPath, mimetype: 'image/png' });
-          } else {
-            cache.set(file.path, null);
-          }
-        } catch (err) {
-          console.error('reels AI restyle failed, using original photo:', err.message);
-          cache.set(file.path, null);
-        }
-      }
-
-      const replacement = cache.get(file.path);
-      if (replacement) list[i] = { ...file, path: replacement.path, mimetype: replacement.mimetype };
+  async function resolveOne(filePath, mimeType, spec) {
+    const durationSec = pickClosestVideoDuration(spec.duration);
+    try {
+      const cropped = await sharp(filePath).resize(720, 1280, { fit: 'cover' }).jpeg({ quality: 90 }).toBuffer();
+      const videoBuffer = await generateVideoClip(cropped, 'image/jpeg', {
+        prompt: buildMotionPrompt({ storeName, category, captionText: spec.text }),
+        durationSec,
+      });
+      const outPath = path.join(workDir, `aivideo-${path.basename(filePath)}.mp4`);
+      fs.writeFileSync(outPath, videoBuffer);
+      return { path: outPath, mimetype: 'video/mp4', duration: durationSec };
+    } catch (err) {
+      console.error('reels AI 영상 생성 실패, 정지 이미지로 대체:', err.message);
     }
+
+    try {
+      const buffer = fs.readFileSync(filePath);
+      const restyled = await restyleImageAsAnimation(buffer, mimeType);
+      if (restyled) {
+        const outPath = path.join(workDir, `aistill-${path.basename(filePath)}.png`);
+        fs.writeFileSync(outPath, restyled);
+        return { path: outPath, mimetype: 'image/png', duration: null };
+      }
+    } catch (err) {
+      console.error('reels AI 정지 이미지 변환도 실패, 원본 사진 사용:', err.message);
+    }
+    return null;
+  }
+
+  for (const spec of specs) {
+    if (spec.kind !== 'photo' || spec.file.mimetype.startsWith('video/')) continue;
+    if (!cache.has(spec.file.path)) cache.set(spec.file.path, resolveOne(spec.file.path, spec.file.mimetype, spec));
+  }
+
+  await Promise.all(cache.values());
+
+  for (const spec of specs) {
+    if (spec.kind !== 'photo' || spec.file.mimetype.startsWith('video/')) continue;
+    const resolved = await cache.get(spec.file.path);
+    if (!resolved) continue;
+    spec.file = { ...spec.file, path: resolved.path, mimetype: resolved.mimetype };
+    if (resolved.duration) spec.duration = resolved.duration;
   }
 }
 
@@ -354,7 +384,7 @@ module.exports = (upload) => {
 
   // 포맷 템플릿(JSON) + 채워진 문구 + 사진들을 받아 실제 mp4 파일을 만든다. 라우트 핸들러와
   // (AI 호출 없이 포맷을 직접 지정해서 돌리는) 테스트 스크립트가 공유해서 쓴다.
-  async function generateReelsVideo({ files, storeName, address, mood, formatResult }) {
+  async function generateReelsVideo({ files, storeName, address, category, mood, formatResult }) {
     const { format, captions, cutCounts, formatId } = formatResult;
     const photoAssignment = selectPhotosForSegments(files, format, cutCounts);
 
@@ -363,8 +393,8 @@ module.exports = (upload) => {
     const clipDurations = [];
 
     try {
-      await restylePhotoAssignment(photoAssignment, workDir);
       const specs = buildClipSpecs(format, captions, cutCounts, photoAssignment, { storeName, address });
+      await prepareAiPhotoSources(specs, workDir, { storeName, category });
 
       for (let idx = 0; idx < specs.length; idx++) {
         const spec = specs[idx];
@@ -518,7 +548,7 @@ module.exports = (upload) => {
 
     try {
       const formatResult = await pickFormatAndCaptions({ storeName, category, features, photoCount: files.length });
-      const { outName, hasMusic } = await generateReelsVideo({ files, storeName, address, mood, formatResult });
+      const { outName, hasMusic } = await generateReelsVideo({ files, storeName, address, category, mood, formatResult });
 
       res.json({
         url: `/output/${outName}`,

@@ -1,5 +1,6 @@
 const express = require('express');
 const { callAI, hasAIKey } = require('../lib/aiClient');
+const { josa } = require('../lib/korean');
 const router = express.Router();
 
 function tag(str) {
@@ -54,9 +55,14 @@ function buildFallbackContent({ storeName, category, features, purpose, region }
       : `${regionPrefix}${storeName} 🌿 ${firstFeature} #${storeTag}${regionTagStr}`,
   ];
 
-  const blog_post = `${region ? `${region}에 위치한 ` : ''}${storeName}은 ${category} 전문점입니다.\n\n${features}\n\n${goal}를 위해 정성껏 준비했습니다. ${storeName}에서 특별한 경험을 만나보세요.`;
+  const eun = josa(storeName, '은', '는');
+  const reul = josa(goal, '을', '를');
+  const blog_post = `${region ? `${region}에 위치한 ` : ''}${storeName}${eun} ${category} 전문점입니다.\n\n${features}\n\n${goal}${reul} 위해 정성껏 준비했습니다. ${storeName}에서 특별한 경험을 만나보세요.`;
 
-  const flyer_text = `${storeName}\n${firstFeature}`;
+  // 포스터는 가게명을 배지(badge)로 이미 크게 보여주므로, 헤드라인에 가게명을 또 넣으면
+  // 같은 이름이 두 번 찍힌다(실제로 보고된 버그) — AI 프롬프트가 지키는 규칙("헤드라인에
+  // 가게명 넣지 않기")을 폴백 문구에도 똑같이 맞춘다.
+  const flyer_text = `${firstFeature}\n${featureList.slice(1, 3).join(' | ') || categoryTag}`;
 
   return { sns_captions, blog_post, flyer_text, fallback: true };
 }

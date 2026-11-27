@@ -40,7 +40,7 @@ const STYLE_PROMPTS = {
 스타일 특징: 굵고 또렷한 잉크 윤곽선, 스크린톤(망점) 패턴으로 표현한 명암과 그림자, 강약이 뚜렷한 선(가는 선과 굵은 선의 대비), 인물이 있다면 크고 반짝이는 눈과 뾰족한 헤어라인 실루엣, 배경에는 속도감을 주는 집중선이나 효과선을 살짝 곁들여도 좋음, 전체적으로 흑백(그레이스케일) 톤.
 중요: 이미지 안에 글자, 텍스트, 말풍선을 절대 넣지 마세요. 오직 일러스트 그림만 그려주세요. 원본 사진의 구도와 소재(사람/사물/공간)는 유지하되, 그림체만 위 스타일로 바꿔주세요.`,
 };
-const DEFAULT_STYLE = 'mizumaru';
+const DEFAULT_STYLE = 'manga';
 
 function toBase64(filePath) {
   const ext = path.extname(filePath).slice(1) || 'jpeg';
@@ -117,6 +117,7 @@ module.exports = (upload) => {
 
       const replacedIndexes = [];
       let quotaExhausted = false;
+      let authFailed = false;
       const panelsHtml = results
         .map((result, i) => {
           let dataUri;
@@ -129,6 +130,11 @@ module.exports = (upload) => {
           } else {
             const reasonMessage = result.reason?.message || '';
             console.error(`illustration comic panel ${i} failed, using original photo:`, reasonMessage);
+            // restyleImageWithPrompt는 이제 시도한 모든 공급자(OpenRouter -> Gemini)의 에러를
+            // 합쳐서 던진다 — 그래서 실제 원인(예: OpenRouter 401)이 Gemini 쪽 보조 실패에
+            // 가려지지 않고 여기서 같이 보인다. 인증 실패와 할당량 소진은 사장님이 할 수 있는
+            // 조치가 다르므로(키 재확인 vs 결제/대기) 메시지를 분리해 보여준다.
+            if (/401|unauthorized|missing authentication|invalid.*api.?key|permission.?denied/i.test(reasonMessage)) authFailed = true;
             if (/429|quota|credit|RESOURCE_EXHAUSTED/i.test(reasonMessage)) quotaExhausted = true;
             replacedIndexes.push(i);
             const { mime, data } = toBase64(inputFiles[i].path);
@@ -167,12 +173,18 @@ module.exports = (upload) => {
       const outPath = path.join(OUTPUT_DIR, outName);
       await pageEl.screenshot({ path: outPath });
 
+      // 인증 실패가 있었다면 할당량 메시지보다 그걸 우선 안내한다 — 키 자체가 안 먹히는 상태에서
+      // "크레딧이 부족하다"고 하면 엉뚱한 곳(결제)을 확인하게 만든다.
+      const quotaMessage = authFailed
+        ? 'AI 이미지 생성 인증에 실패했어요(API 키가 비어있거나 잘못됐을 가능성이 높아요). Render 환경변수의 OPENROUTER_API_KEY/GEMINI_API_KEY 값을 다시 확인하고 재배포해주세요.'
+        : quotaExhausted
+          ? 'AI 이미지 생성 크레딧/한도가 부족해서 일부 컷은 원본 사진으로 대체됐어요. OpenRouter(openrouter.ai/credits) 또는 Gemini(aistudio.google.com) 쪽 잔액을 확인해주세요.'
+          : null;
+
       res.json({
         url: `/output/${outName}`,
         replacedIndexes,
-        quotaMessage: quotaExhausted
-          ? 'AI 이미지 생성 크레딧/한도가 부족해서 일부 컷은 원본 사진으로 대체됐어요. OpenRouter(openrouter.ai/credits) 또는 Gemini(aistudio.google.com) 쪽 잔액을 확인해주세요.'
-          : null,
+        quotaMessage,
       });
     } catch (err) {
       console.error('illustration comic error:', err.response?.data || err.message);

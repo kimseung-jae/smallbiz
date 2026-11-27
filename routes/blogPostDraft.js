@@ -1,17 +1,7 @@
 const express = require('express');
 const { callAI, hasAIKey } = require('../lib/aiClient');
+const { josa } = require('../lib/korean');
 const router = express.Router();
-
-// 한글 받침 유무에 따라 올바른 조사를 골라줌 — "OO을(를)" 같은 어색한 표기 대신 자연스러운 문장을 위해
-function hasBatchim(word) {
-  const lastChar = String(word || '').trim().slice(-1);
-  const code = lastChar.charCodeAt(0);
-  if (code < 0xac00 || code > 0xd7a3) return true;
-  return (code - 0xac00) % 28 !== 0;
-}
-function josa(word, withBatchim, withoutBatchim) {
-  return hasBatchim(word) ? withBatchim : withoutBatchim;
-}
 
 // 사장님이 "본인 명의"로 직접 올리는 블로그 홍보 원고를 만들어주는 라우트.
 // 손님인 척 위장한 가짜 후기가 아니라, 사장님 본인 목소리로 쓰는 매장 소개 콘텐츠임을

@@ -17,8 +17,40 @@ function pickClosestVideoDuration(seconds) {
   return VIDEO_DURATIONS.reduce((best, d) => (Math.abs(d - seconds) < Math.abs(best - seconds) ? d : best), VIDEO_DURATIONS[0]);
 }
 
-function buildMotionPrompt({ storeName, category, captionText }) {
-  return `${category || '소상공인 가게'}(${storeName || ''}) 홍보 영상의 한 장면. "${captionText || ''}" 분위기를 살려서, 카메라가 아주 부드럽고 천천히 움직인다(패닝 또는 살짝 줌인/줌아웃). 사실적이고 따뜻한 분위기로, 과장되거나 빠른 컷 없이 자연스럽게. 사진 속 간판·메뉴·인테리어·음식의 구도와 디테일은 최대한 그대로 유지해줘.`;
+// 무드별 카메라 톤 — 음악(pickMusic)과 같은 bright/calm/trendy 분류를 영상 프롬프트에도 맞춰서
+// 음악과 영상이 같은 인상을 주도록 한다.
+const MOOD_STYLE = {
+  bright: '밝고 경쾌한 톤, 화사한 자연광 느낌으로 생동감 있게',
+  calm: '차분하고 담백한 톤, 은은한 자연광으로 여유 있게',
+  trendy: '감각적이고 세련된 톤, 대비가 선명한 조명으로 트렌디하게',
+};
+
+// 같은 컷이라도 영상 내 위치(처음/중간/끝)에 따라 카메라 움직임을 다르게 줘서, 한 릴스 안의
+// 여러 컷이 전부 같은 줌인처럼 단조로워 보이지 않게 한다.
+const SHOT_STYLES = [
+  '카메라가 피사체를 향해 아주 천천히 다가가는 완만한 줌인(establishing shot)',
+  '카메라가 좌우로 아주 느리게 수평 이동하는 부드러운 패닝',
+  '카메라가 살짝 아래에서 위로 천천히 틸트업하며 디테일을 보여줌',
+  '카메라가 피사체에서 서서히 멀어지는 완만한 줌아웃',
+];
+
+function pickShotStyle(cutIndex, cutCount) {
+  if (cutCount <= 1) return SHOT_STYLES[0];
+  if (cutIndex === 0) return SHOT_STYLES[0];
+  if (cutIndex === cutCount - 1) return SHOT_STYLES[3];
+  return SHOT_STYLES[(cutIndex % 2) + 1];
+}
+
+function buildMotionPrompt({ storeName, category, captionText, mood, cutIndex = 0, cutCount = 1 }) {
+  const moodStyle = MOOD_STYLE[mood] || '사실적이고 따뜻한 톤으로';
+  const shotStyle = pickShotStyle(cutIndex, cutCount);
+  return [
+    `${category || '소상공인 가게'}(${storeName || ''}) 홍보 영상의 한 장면.`,
+    `"${captionText || ''}" 라는 문구의 분위기를 살려서, ${moodStyle} 표현해줘.`,
+    `카메라 움직임: ${shotStyle}. 과장되거나 빠른 컷, 흔들림 없이 끝까지 매끄럽게 움직여야 해.`,
+    '사진 속 간판·메뉴판·가격표의 글자, 음식과 인테리어의 구도·색감·디테일은 절대 왜곡하거나 바꾸지 말고 최대한 그대로 유지해줘.',
+    '사람 얼굴이 보인다면 표정과 생김새를 바꾸지 말고 자연스러운 움직임만 더해줘.',
+  ].join(' ');
 }
 
 // Render 무료 플랜(RAM 512MB)에서 1080x1920은 물론 720x1280도 "Ran out of memory (used over
@@ -285,7 +317,7 @@ function selectPhotosForSegments(files, format, cutCounts) {
 // 같은 사진이 커서 순환으로 여러 컷에 중복 배정될 수 있어 경로별로 한 번만 생성해서 캐싱하고,
 // 사진마다 독립적인 네트워크 호출(폴링 대기 수십 초~1~2분)이라 Promise.all로 동시에 처리해
 // 전체 대기시간이 "컷 수 x 생성시간"이 아니라 "가장 느린 컷 1개" 수준이 되게 한다.
-async function prepareAiPhotoSources(specs, workDir, { storeName, category }) {
+async function prepareAiPhotoSources(specs, workDir, { storeName, category, mood }) {
   if (!hasImageAIKey()) return;
   const cache = new Map();
 
@@ -294,7 +326,14 @@ async function prepareAiPhotoSources(specs, workDir, { storeName, category }) {
     try {
       const cropped = await sharp(filePath).resize(720, 1280, { fit: 'cover' }).jpeg({ quality: 90 }).toBuffer();
       const videoBuffer = await generateVideoClip(cropped, 'image/jpeg', {
-        prompt: buildMotionPrompt({ storeName, category, captionText: spec.text }),
+        prompt: buildMotionPrompt({
+          storeName,
+          category,
+          captionText: spec.text,
+          mood,
+          cutIndex: spec.cutIndex || 0,
+          cutCount: spec.cutCount || 1,
+        }),
         durationSec,
       });
       const outPath = path.join(workDir, `aivideo-${path.basename(filePath)}.mp4`);
@@ -306,7 +345,7 @@ async function prepareAiPhotoSources(specs, workDir, { storeName, category }) {
 
     try {
       const buffer = fs.readFileSync(filePath);
-      const restyled = await restyleImageAsAnimation(buffer, mimeType);
+      const restyled = await restyleImageAsAnimation(buffer, mimeType, { storeName, category, mood });
       if (restyled) {
         const outPath = path.join(workDir, `aistill-${path.basename(filePath)}.png`);
         fs.writeFileSync(outPath, restyled);
@@ -409,7 +448,7 @@ module.exports = (upload) => {
 
     try {
       const specs = buildClipSpecs(format, captions, cutCounts, photoAssignment, { storeName, address });
-      await prepareAiPhotoSources(specs, workDir, { storeName, category });
+      await prepareAiPhotoSources(specs, workDir, { storeName, category, mood });
 
       for (let idx = 0; idx < specs.length; idx++) {
         const spec = specs[idx];

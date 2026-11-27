@@ -1,7 +1,7 @@
 {
   "name": "hanul-platform",
   "version": "1.0.0",
-  "description": "한을 - 소상공인 AI 마케팅 콘텐츠 자동 생성 플랫폼 (로그인 없이 사진만 넣으면 포스터/릴스 생성)",
+  "description": "한을 - 소상공인 AI 마케팅 콘텐츠 자동 생성 플랫폼 (로그인 없이 가게명만 검색하면 포스터/릴스 생성)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

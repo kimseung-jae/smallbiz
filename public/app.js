@@ -1017,11 +1017,12 @@ const webtoonBtn = document.getElementById('webtoonBtn');
 const comicArea = document.getElementById('comicArea');
 const cardNewsBtn = document.getElementById('cardNewsBtn');
 const cardNewsArea = document.getElementById('cardNewsArea');
+const generateAllBtn = document.getElementById('generateAllBtn');
 
 // 릴스/카드뉴스/포토툰/AI 일러스트 만화는 전부 무료 서버가 감당하기 버거운 무거운 작업이다.
 // 한 사람이 여러 버튼을 연달아 눌러서 이 요청들이 동시에 서버에 들어가면 서버가 죽는 걸
 // 실제로 확인했다 — 하나라도 진행 중이면 나머지 버튼도 같이 잠가서 애초에 겹치지 않게 한다.
-const HEAVY_BUTTONS = [generateBtn, cardNewsBtn, webtoonBtn, illustComicBtn];
+const HEAVY_BUTTONS = [generateBtn, cardNewsBtn, webtoonBtn, illustComicBtn, generateAllBtn];
 function lockHeavyButtons() {
   HEAVY_BUTTONS.forEach((b) => { b.disabled = true; });
 }
@@ -1090,7 +1091,7 @@ function splitReviewIntoCaptions(review, count) {
   return Array.from({ length: count }, (_, i) => parts[i] || '');
 }
 
-illustComicBtn.addEventListener('click', async () => {
+async function runIllustComic() {
   if (selectedFiles.length < 2) {
     illustComicArea.innerHTML = '<div class="blog-note">AI 일러스트 만화는 사진이 최소 2장 필요해요.</div>';
     return;
@@ -1151,9 +1152,10 @@ illustComicBtn.addEventListener('click', async () => {
     stopTimer();
     unlockHeavyButtons();
   }
-});
+}
+illustComicBtn.addEventListener('click', runIllustComic);
 
-cardNewsBtn.addEventListener('click', async () => {
+async function runCardNews() {
   if (!selectedFiles.length) {
     cardNewsArea.innerHTML = '<div class="blog-note">사진을 1장 이상 올려주세요.</div>';
     return;
@@ -1208,6 +1210,21 @@ cardNewsBtn.addEventListener('click', async () => {
   } finally {
     stopTimer();
     unlockHeavyButtons();
+  }
+}
+cardNewsBtn.addEventListener('click', runCardNews);
+
+// 세 가지를 한 번에 순서대로 만든다 — 서버가 무거운 작업을 동시에 못 버텨서(위 HEAVY_BUTTONS
+// 주석 참고) 병렬이 아니라 하나씩 기다렸다가 다음으로 넘어간다. 하나가 실패해도(사진 부족 등)
+// 나머지는 계속 진행한다.
+generateAllBtn.addEventListener('click', async () => {
+  generateAllBtn.disabled = true;
+  try {
+    await runCardNews();
+    await generateComic('/api/webtoon', '포토툰');
+    await runIllustComic();
+  } finally {
+    generateAllBtn.disabled = false;
   }
 });
 

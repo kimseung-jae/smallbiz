@@ -7,8 +7,15 @@ const { serializeUpload } = require('../lib/requestQueue');
 
 const OUTPUT_DIR = path.join(__dirname, '..', 'output');
 
-const WIDTH = 1080;
-const HEIGHT = 1350;
+const LAYOUT_WIDTH = 1080;
+const LAYOUT_HEIGHT = 1350;
+// 실제 래스터화 해상도는 레이아웃 치수의 배수로 키운다 — viewBox는 LAYOUT_*를 그대로 쓰므로
+// 텍스트/배지 위치 계산 로직은 바뀌지 않고, 최종 PNG만 더 선명해진다(인쇄/큰 화면 전시용).
+const RENDER_SCALE = 2;
+const WIDTH = LAYOUT_WIDTH;
+const HEIGHT = LAYOUT_HEIGHT;
+const OUTPUT_WIDTH = LAYOUT_WIDTH * RENDER_SCALE;
+const OUTPUT_HEIGHT = LAYOUT_HEIGHT * RENDER_SCALE;
 
 function escapeXml(str) {
   return String(str)
@@ -199,7 +206,7 @@ function buildBottomLayout({ storeName, address, headlineLines, headlineSize, su
   const { badgeSvg, metaSvg } = buildBadgeAndMeta({ storeName, address });
 
   return `
-<svg width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
+<svg width="${OUTPUT_WIDTH}" height="${OUTPUT_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
   ${svgDefs()}
 
   <rect width="${WIDTH}" height="${HEIGHT}" fill="url(#overlayGradient)" />
@@ -243,7 +250,7 @@ function buildCenterLayout({ storeName, address, headlineLines, headlineSize, su
   const { badgeSvg, metaSvg } = buildBadgeAndMeta({ storeName, address });
 
   return `
-<svg width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
+<svg width="${OUTPUT_WIDTH}" height="${OUTPUT_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
   ${svgDefs()}
 
   <rect width="${WIDTH}" height="${HEIGHT}" fill="url(#overlayGradientCenter)" />
@@ -295,7 +302,7 @@ function buildTopBandLayout({ storeName, address, headlineLines, headlineSize, s
     : '';
 
   return `
-<svg width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
+<svg width="${OUTPUT_WIDTH}" height="${OUTPUT_HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}" xmlns="http://www.w3.org/2000/svg">
   ${svgDefs()}
 
   <rect width="${WIDTH}" height="${HEIGHT}" fill="url(#vignette)" />
@@ -386,19 +393,19 @@ module.exports = (upload) => {
 
       let photoPipeline;
       if (focusY === null || Number.isNaN(focusY)) {
-        photoPipeline = sharp(imagePath).resize(WIDTH, HEIGHT, { fit: 'cover', position: 'attention' });
+        photoPipeline = sharp(imagePath).resize(OUTPUT_WIDTH, OUTPUT_HEIGHT, { fit: 'cover', position: 'attention' });
       } else {
         const { width: srcWidth, height: srcHeight } = await sharp(imagePath).metadata();
-        const scale = Math.max(WIDTH / srcWidth, HEIGHT / srcHeight);
+        const scale = Math.max(OUTPUT_WIDTH / srcWidth, OUTPUT_HEIGHT / srcHeight);
         const scaledWidth = Math.round(srcWidth * scale);
         const scaledHeight = Math.round(srcHeight * scale);
-        const left = Math.round((scaledWidth - WIDTH) / 2);
-        const maxTop = Math.max(0, scaledHeight - HEIGHT);
+        const left = Math.round((scaledWidth - OUTPUT_WIDTH) / 2);
+        const maxTop = Math.max(0, scaledHeight - OUTPUT_HEIGHT);
         const top = Math.round(maxTop * focusY);
 
         photoPipeline = sharp(imagePath)
           .resize(scaledWidth, scaledHeight)
-          .extract({ left, top, width: WIDTH, height: HEIGHT });
+          .extract({ left, top, width: OUTPUT_WIDTH, height: OUTPUT_HEIGHT });
       }
 
       const photoBuffer = await photoPipeline
